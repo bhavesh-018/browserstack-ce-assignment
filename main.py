@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+from googletrans import Translator
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
@@ -104,12 +105,25 @@ def scrape_opinion_articles(driver):
     return articles
 
 
+def translate_titles(articles):
+    translator = Translator()
+    print("\nTranslating article titles...")
+    for article in articles:
+        try:
+            result = translator.translate(article["title"], src="es", dest="en")
+            article["translated_title"] = result.text
+        except Exception as e:
+            print(f"  Translation failed for '{article['title']}': {e}")
+            article["translated_title"] = ""
+
+
 def print_articles(articles):
     for i, article in enumerate(articles, start=1):
         print(f"\n--- Article {i} ---")
-        print(f"Title:   {article['title']}")
-        print(f"Content: {article['content'] or '(no teaser available)'}")
-        print(f"URL:     {article['url']}")
+        print(f"Title (ES): {article['title']}")
+        print(f"Title (EN): {article.get('translated_title', '')}")
+        print(f"Content:    {article['content'] or '(no teaser available)'}")
+        print(f"URL:        {article['url']}")
 
 
 def download_image(url, filepath):
@@ -148,6 +162,7 @@ def main():
         articles = scrape_opinion_articles(driver)
         print(f"Found {len(articles)} articles.\n")
 
+        translate_titles(articles)
         print_articles(articles)
 
         print("\nDownloading cover images...")
