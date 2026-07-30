@@ -13,6 +13,7 @@ BROWSERSTACK_USERNAME = os.getenv("BROWSERSTACK_USERNAME")
 BROWSERSTACK_ACCESS_KEY = os.getenv("BROWSERSTACK_ACCESS_KEY")
 
 ELPAIS_URL = "https://elpais.com"
+OPINION_URL = "https://elpais.com/opinion/"
 
 
 def build_local_driver():
@@ -44,6 +45,15 @@ def verify_spanish_language(driver):
         print(f"Warning: unexpected language attribute '{lang}'")
 
 
+def navigate_to_opinion(driver):
+    print("Navigating to Opinion section...")
+    driver.get(OPINION_URL)
+    WebDriverWait(driver, 10).until(
+        EC.presence_of_element_located((By.TAG_NAME, "article"))
+    )
+    print("Opinion section loaded.")
+
+
 def main():
     driver = build_local_driver()
     try:
@@ -53,7 +63,9 @@ def main():
         accept_cookie_banner(driver)
         verify_spanish_language(driver)
 
-        print("Homepage loaded successfully.")
+        navigate_to_opinion(driver)
+
+        print("Done.")
     finally:
         driver.quit()
 
