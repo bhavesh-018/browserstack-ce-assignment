@@ -1,4 +1,6 @@
 import os
+import re
+from collections import Counter
 from dotenv import load_dotenv
 from googletrans import Translator
 from selenium import webdriver
@@ -22,10 +24,18 @@ IMAGES_DIR = "images"
 
 def build_local_driver():
     options = webdriver.ChromeOptions()
-    options.add_argument("--start-maximized")
+    options.page_load_strategy = 'eager'  # Don't wait for slow trackers to load
+    options.add_argument("--window-size=1920,1080")
     options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--lang=es")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
+    options.add_experimental_option("prefs", {"intl.accept_languages": "es,es-ES"})
     service = Service(ChromeDriverManager().install())
     driver = webdriver.Chrome(service=service, options=options)
     driver.execute_cdp_cmd(
@@ -42,6 +52,9 @@ def accept_cookie_banner(driver):
         )
         accept_button.click()
         print("Cookie banner dismissed.")
+        WebDriverWait(driver, 10).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
     except Exception:
         print("No cookie banner found, continuing.")
 
@@ -56,14 +69,6 @@ def verify_spanish_language(driver):
     else:
         print(f"Warning: unexpected language attribute '{lang}'")
 
-
-def navigate_to_opinion(driver):
-    print("Navigating to Opinion section...")
-    driver.get(OPINION_URL)
-    WebDriverWait(driver, 20).until(
-        lambda d: d.execute_script("return document.readyState") == "complete"
-    )
-    print("Opinion section loaded.")
 
 
 def scrape_opinion_articles(driver):
@@ -126,6 +131,24 @@ def print_articles(articles):
         print(f"URL:        {article['url']}")
 
 
+def analyze_repeated_words(articles):
+    all_words = []
+    for article in articles:
+        title = article.get("translated_title", "")
+        words = re.findall(r"[a-zA-Z]+", title.lower())
+        all_words.extend(words)
+
+    word_counts = Counter(all_words)
+    repeated = {word: count for word, count in word_counts.items() if count > 2}
+
+    print("\nWords repeated more than twice across all translated titles:")
+    if repeated:
+        for word, count in sorted(repeated.items(), key=lambda x: -x[1]):
+            print(f"  '{word}': {count} times")
+    else:
+        print("  (none found)")
+
+
 def download_image(url, filepath):
     response = requests.get(url, timeout=10)
     response.raise_for_status()
@@ -151,12 +174,16 @@ def main():
     driver = build_local_driver()
     try:
         print(f"Opening {ELPAIS_URL} ...")
-        driver.get(ELPAIS_URL)
+        driver.get(OPINION_URL)
 
         accept_cookie_banner(driver)
         verify_spanish_language(driver)
 
-        navigate_to_opinion(driver)
+        print("Waiting for articles to load...")
+        WebDriverWait(driver, 30).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "article.c"))
+        )
+        print("Opinion section loaded.")
 
         print("\nScraping first 5 articles...")
         articles = scrape_opinion_articles(driver)
@@ -164,6 +191,7 @@ def main():
 
         translate_titles(articles)
         print_articles(articles)
+        analyze_repeated_words(articles)
 
         print("\nDownloading cover images...")
         save_article_images(articles)
