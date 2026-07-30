@@ -1,5 +1,6 @@
 import os
 import re
+import concurrent.futures
 from collections import Counter
 from dotenv import load_dotenv
 from googletrans import Translator
@@ -43,6 +44,48 @@ def build_local_driver():
         {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"},
     )
     return driver
+
+
+def build_remote_driver(env_config):
+    bstack_options = {
+        "os": env_config.get("os"),
+        "osVersion": env_config.get("osVersion"),
+        "deviceName": env_config.get("deviceName"),
+        "realMobile": env_config.get("realMobile"),
+        "browserVersion": env_config.get("browserVersion", "latest"),
+        "projectName": "ElPais Web Scraper",
+        "buildName": "Parallel Execution Build",
+        "sessionName": env_config.get("name"),
+        "userName": BROWSERSTACK_USERNAME,
+        "accessKey": BROWSERSTACK_ACCESS_KEY,
+    }
+    
+    # Filter out None values to prevent NilClass errors on BrowserStack
+    bstack_options = {k: v for k, v in bstack_options.items() if v is not None}
+    
+    # Use appropriate options class based on browser
+    browser = env_config.get("browserName", "").lower()
+    if browser == "chrome":
+        options = webdriver.ChromeOptions()
+        options.add_argument("--lang=es")
+        options.add_argument("--disable-blink-features=AutomationControlled")
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        options.add_experimental_option("useAutomationExtension", False)
+        options.add_experimental_option("prefs", {"intl.accept_languages": "es,es-ES"})
+    elif browser == "safari":
+        options = webdriver.SafariOptions()
+    elif browser == "edge":
+        options = webdriver.EdgeOptions()
+    elif browser == "firefox":
+        options = webdriver.FirefoxOptions()
+    else:
+        # Default fallback, usually works for mobile apps too if specified properly
+        options = webdriver.ChromeOptions() 
+
+    options.set_capability("bstack:options", bstack_options)
+    
+    url = f"https://{BROWSERSTACK_USERNAME}:{BROWSERSTACK_ACCESS_KEY}@hub-cloud.browserstack.com/wd/hub"
+    return webdriver.Remote(command_executor=url, options=options)
 
 
 def accept_cookie_banner(driver):
@@ -156,48 +199,102 @@ def download_image(url, filepath):
         f.write(response.content)
 
 
-def save_article_images(articles):
-    os.makedirs(IMAGES_DIR, exist_ok=True)
+def save_article_images(articles, env_name):
+    target_dir = os.path.join(IMAGES_DIR, env_name.replace(" ", "_").lower())
+    os.makedirs(target_dir, exist_ok=True)
+    
     for i, article in enumerate(articles, start=1):
         if not article["image_url"]:
-            print(f"  Article {i}: no image available.")
+            print(f"[{env_name}] Article {i}: no image available.")
             continue
-        filepath = os.path.join(IMAGES_DIR, f"article_{i}.jpg")
+        filepath = os.path.join(target_dir, f"article_{i}.jpg")
         try:
             download_image(article["image_url"], filepath)
-            print(f"  Article {i}: image saved → {filepath}")
+            print(f"[{env_name}] Article {i}: image saved → {filepath}")
         except Exception as e:
-            print(f"  Article {i}: failed to download image — {e}")
+            print(f"[{env_name}] Article {i}: failed to download image — {e}")
 
 
-def main():
-    driver = build_local_driver()
+def run_scraper(driver, env_name="Local"):
     try:
-        print(f"Opening {ELPAIS_URL} ...")
+        print(f"[{env_name}] Opening {OPINION_URL} ...")
         driver.get(OPINION_URL)
 
         accept_cookie_banner(driver)
         verify_spanish_language(driver)
 
-        print("Waiting for articles to load...")
+        print(f"[{env_name}] Waiting for articles to load...")
         WebDriverWait(driver, 30).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, "article.c"))
         )
-        print("Opinion section loaded.")
+        print(f"[{env_name}] Opinion section loaded.")
 
-        print("\nScraping first 5 articles...")
+        print(f"\n[{env_name}] Scraping first 5 articles...")
         articles = scrape_opinion_articles(driver)
-        print(f"Found {len(articles)} articles.\n")
+        print(f"[{env_name}] Found {len(articles)} articles.\n")
 
         translate_titles(articles)
         print_articles(articles)
         analyze_repeated_words(articles)
 
-        print("\nDownloading cover images...")
-        save_article_images(articles)
+        print(f"\n[{env_name}] Downloading cover images...")
+        save_article_images(articles, env_name)
 
+    except Exception as e:
+        print(f"[{env_name}] Execution failed: {e}")
     finally:
         driver.quit()
+
+
+def execute_remote(env_config):
+    env_name = env_config.get("name", "Unknown")
+    try:
+        driver = build_remote_driver(env_config)
+        run_scraper(driver, env_name)
+    except Exception as e:
+        print(f"[{env_name}] Failed to start session: {e}")
+
+
+def main():
+    if BROWSERSTACK_USERNAME and BROWSERSTACK_ACCESS_KEY:
+        print("BrowserStack credentials found. Running in parallel across environments...\n")
+        environments = [
+            {
+                "browserName": "Chrome",
+                "os": "Windows",
+                "osVersion": "11",
+                "name": "Windows 11 Chrome"
+            },
+            {
+                "browserName": "Safari",
+                "os": "OS X",
+                "osVersion": "Ventura",
+                "name": "macOS Ventura Safari"
+            },
+            {
+                "browserName": "chrome",
+                "deviceName": "Samsung Galaxy S22",
+                "osVersion": "12.0",
+                "realMobile": "true",
+                "name": "Android Samsung S22"
+            },
+            {
+                "browserName": "safari",
+                "deviceName": "iPhone 14",
+                "osVersion": "16",
+                "realMobile": "true",
+                "name": "iOS iPhone 14"
+            }
+        ]
+        
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(environments)) as executor:
+            executor.map(execute_remote, environments)
+            
+        print("\nParallel execution completed.")
+    else:
+        print("No BrowserStack credentials found. Running locally...\n")
+        driver = build_local_driver()
+        run_scraper(driver, "Local")
 
 
 if __name__ == "__main__":
