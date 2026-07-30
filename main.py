@@ -5,7 +5,9 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import NoSuchElementException
 from webdriver_manager.chrome import ChromeDriverManager
+import requests
 
 load_dotenv()
 
@@ -14,13 +16,22 @@ BROWSERSTACK_ACCESS_KEY = os.getenv("BROWSERSTACK_ACCESS_KEY")
 
 ELPAIS_URL = "https://elpais.com"
 OPINION_URL = "https://elpais.com/opinion/"
+IMAGES_DIR = "images"
 
 
 def build_local_driver():
     options = webdriver.ChromeOptions()
     options.add_argument("--start-maximized")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
     service = Service(ChromeDriverManager().install())
-    return webdriver.Chrome(service=service, options=options)
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.execute_cdp_cmd(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"},
+    )
+    return driver
 
 
 def accept_cookie_banner(driver):
@@ -48,10 +59,78 @@ def verify_spanish_language(driver):
 def navigate_to_opinion(driver):
     print("Navigating to Opinion section...")
     driver.get(OPINION_URL)
-    WebDriverWait(driver, 10).until(
-        EC.presence_of_element_located((By.TAG_NAME, "article"))
+    WebDriverWait(driver, 20).until(
+        lambda d: d.execute_script("return document.readyState") == "complete"
     )
     print("Opinion section loaded.")
+
+
+def scrape_opinion_articles(driver):
+    article_elements = driver.find_elements(By.CSS_SELECTOR, "article.c")
+
+    articles = []
+    for element in article_elements:
+        if len(articles) == 5:
+            break
+
+        try:
+            title_anchor = element.find_element(By.CSS_SELECTOR, "h2.c_t a")
+        except NoSuchElementException:
+            continue
+
+        title = title_anchor.text.strip()
+        url = title_anchor.get_attribute("href")
+
+        if not title:
+            continue
+
+        try:
+            content = element.find_element(By.CSS_SELECTOR, "p.c_d").text.strip()
+        except NoSuchElementException:
+            content = ""
+
+        try:
+            img_url = element.find_element(By.CSS_SELECTOR, "img.c_m_e").get_attribute("src")
+        except NoSuchElementException:
+            img_url = None
+
+        articles.append({
+            "title": title,
+            "content": content,
+            "url": url,
+            "image_url": img_url,
+        })
+
+    return articles
+
+
+def print_articles(articles):
+    for i, article in enumerate(articles, start=1):
+        print(f"\n--- Article {i} ---")
+        print(f"Title:   {article['title']}")
+        print(f"Content: {article['content'] or '(no teaser available)'}")
+        print(f"URL:     {article['url']}")
+
+
+def download_image(url, filepath):
+    response = requests.get(url, timeout=10)
+    response.raise_for_status()
+    with open(filepath, "wb") as f:
+        f.write(response.content)
+
+
+def save_article_images(articles):
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    for i, article in enumerate(articles, start=1):
+        if not article["image_url"]:
+            print(f"  Article {i}: no image available.")
+            continue
+        filepath = os.path.join(IMAGES_DIR, f"article_{i}.jpg")
+        try:
+            download_image(article["image_url"], filepath)
+            print(f"  Article {i}: image saved → {filepath}")
+        except Exception as e:
+            print(f"  Article {i}: failed to download image — {e}")
 
 
 def main():
@@ -65,7 +144,15 @@ def main():
 
         navigate_to_opinion(driver)
 
-        print("Done.")
+        print("\nScraping first 5 articles...")
+        articles = scrape_opinion_articles(driver)
+        print(f"Found {len(articles)} articles.\n")
+
+        print_articles(articles)
+
+        print("\nDownloading cover images...")
+        save_article_images(articles)
+
     finally:
         driver.quit()
 
