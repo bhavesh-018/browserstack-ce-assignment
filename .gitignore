@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 images/
 *.log
+browserstack_evidence/
+download_evidence.py

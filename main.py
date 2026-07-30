@@ -1,5 +1,7 @@
 import os
 import re
+import time
+import threading
 import concurrent.futures
 from collections import Counter
 from dotenv import load_dotenv
@@ -9,7 +11,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import NoSuchElementException, TimeoutException, StaleElementReferenceException
 from webdriver_manager.chrome import ChromeDriverManager
 import requests
 
@@ -22,10 +24,15 @@ ELPAIS_URL = "https://elpais.com"
 OPINION_URL = "https://elpais.com/opinion/"
 IMAGES_DIR = "images"
 
+print_lock = threading.Lock()
+
+def safe_print(msg):
+    with print_lock:
+        print(msg)
 
 def build_local_driver():
     options = webdriver.ChromeOptions()
-    options.page_load_strategy = 'eager'  # Don't wait for slow trackers to load
+    options.page_load_strategy = 'eager'
     options.add_argument("--window-size=1920,1080")
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_argument("--disable-gpu")
@@ -53,8 +60,8 @@ def build_remote_driver(env_config):
         "deviceName": env_config.get("deviceName"),
         "realMobile": env_config.get("realMobile"),
         "browserVersion": env_config.get("browserVersion", "latest"),
-        "projectName": "ElPais Web Scraper",
-        "buildName": "Parallel Execution Build",
+        "projectName": "ElPais Opinion Scraper",
+        "buildName": "Cross Browser Test",
         "sessionName": env_config.get("name"),
         "userName": BROWSERSTACK_USERNAME,
         "accessKey": BROWSERSTACK_ACCESS_KEY,
@@ -79,7 +86,6 @@ def build_remote_driver(env_config):
     elif browser == "firefox":
         options = webdriver.FirefoxOptions()
     else:
-        # Default fallback, usually works for mobile apps too if specified properly
         options = webdriver.ChromeOptions() 
 
     options.set_capability("bstack:options", bstack_options)
@@ -88,93 +94,90 @@ def build_remote_driver(env_config):
     return webdriver.Remote(command_executor=url, options=options)
 
 
-def accept_cookie_banner(driver):
+def accept_cookie_banner(driver, env_name="Local"):
     try:
         accept_button = WebDriverWait(driver, 8).until(
             EC.element_to_be_clickable((By.ID, "didomi-notice-agree-button"))
         )
         accept_button.click()
-        print("Cookie banner dismissed.")
+        safe_print(f"[{env_name}] Cookie banner dismissed.")
         WebDriverWait(driver, 10).until(
             lambda d: d.execute_script("return document.readyState") == "complete"
         )
     except Exception:
-        print("No cookie banner found, continuing.")
+        safe_print(f"[{env_name}] No cookie banner found, continuing.")
 
 
-def verify_spanish_language(driver):
-    html_element = WebDriverWait(driver, 10).until(
-        EC.presence_of_element_located((By.TAG_NAME, "html"))
-    )
-    lang = html_element.get_attribute("lang")
-    if lang and lang.startswith("es"):
-        print(f"Language confirmed: {lang}")
-    else:
-        print(f"Warning: unexpected language attribute '{lang}'")
-
+def verify_spanish_language(driver, env_name="Local"):
+    try:
+        html_element = WebDriverWait(driver, 10).until(
+            EC.presence_of_element_located((By.TAG_NAME, "html"))
+        )
+        lang = html_element.get_attribute("lang")
+        if lang and lang.startswith("es"):
+            safe_print(f"[{env_name}] Language confirmed: {lang}")
+        else:
+            safe_print(f"[{env_name}] Warning: unexpected language attribute '{lang}'")
+    except Exception as e:
+        safe_print(f"[{env_name}] Failed to verify language: {e}")
 
 
 def scrape_opinion_articles(driver):
-    article_elements = driver.find_elements(By.CSS_SELECTOR, "article.c")
-
     articles = []
-    for element in article_elements:
-        if len(articles) == 5:
-            break
+    initial_elements = driver.find_elements(By.CSS_SELECTOR, "article.c")
+    num_to_scrape = min(len(initial_elements), 5)
 
+    for i in range(num_to_scrape):
         try:
+            # Re-fetch elements on every iteration to avoid StaleElementReferenceException
+            elements = driver.find_elements(By.CSS_SELECTOR, "article.c")
+            if i >= len(elements):
+                break
+            
+            element = elements[i]
             title_anchor = element.find_element(By.CSS_SELECTOR, "h2.c_t a")
+            
+            title = title_anchor.text.strip()
+            url = title_anchor.get_attribute("href")
+
+            if not title:
+                continue
+
+            try:
+                content = element.find_element(By.CSS_SELECTOR, "p.c_d").text.strip()
+            except NoSuchElementException:
+                content = ""
+
+            try:
+                img_url = element.find_element(By.CSS_SELECTOR, "img.c_m_e").get_attribute("src")
+            except NoSuchElementException:
+                img_url = None
+
+            articles.append({
+                "title": title,
+                "content": content,
+                "url": url,
+                "image_url": img_url,
+            })
+        except StaleElementReferenceException:
+            continue
         except NoSuchElementException:
             continue
-
-        title = title_anchor.text.strip()
-        url = title_anchor.get_attribute("href")
-
-        if not title:
-            continue
-
-        try:
-            content = element.find_element(By.CSS_SELECTOR, "p.c_d").text.strip()
-        except NoSuchElementException:
-            content = ""
-
-        try:
-            img_url = element.find_element(By.CSS_SELECTOR, "img.c_m_e").get_attribute("src")
-        except NoSuchElementException:
-            img_url = None
-
-        articles.append({
-            "title": title,
-            "content": content,
-            "url": url,
-            "image_url": img_url,
-        })
 
     return articles
 
 
 def translate_titles(articles):
     translator = Translator()
-    print("\nTranslating article titles...")
     for article in articles:
         try:
             result = translator.translate(article["title"], src="es", dest="en")
             article["translated_title"] = result.text
-        except Exception as e:
-            print(f"  Translation failed for '{article['title']}': {e}")
+        except Exception:
             article["translated_title"] = ""
 
 
-def print_articles(articles):
-    for i, article in enumerate(articles, start=1):
-        print(f"\n--- Article {i} ---")
-        print(f"Title (ES): {article['title']}")
-        print(f"Title (EN): {article.get('translated_title', '')}")
-        print(f"Content:    {article['content'] or '(no teaser available)'}")
-        print(f"URL:        {article['url']}")
-
-
-def analyze_repeated_words(articles):
+def analyze_repeated_words(articles, env_name="Local"):
     all_words = []
     for article in articles:
         title = article.get("translated_title", "")
@@ -184,12 +187,13 @@ def analyze_repeated_words(articles):
     word_counts = Counter(all_words)
     repeated = {word: count for word, count in word_counts.items() if count > 2}
 
-    print("\nWords repeated more than twice across all translated titles:")
+    out = f"[{env_name}] Words repeated more than twice across all translated titles:\n"
     if repeated:
         for word, count in sorted(repeated.items(), key=lambda x: -x[1]):
-            print(f"  '{word}': {count} times")
+            out += f"  '{word}': {count} times\n"
     else:
-        print("  (none found)")
+        out += "  (none found)"
+    safe_print(out)
 
 
 def download_image(url, filepath):
@@ -205,43 +209,56 @@ def save_article_images(articles, env_name):
     
     for i, article in enumerate(articles, start=1):
         if not article["image_url"]:
-            print(f"[{env_name}] Article {i}: no image available.")
+            safe_print(f"[{env_name}] Article {i}: no image available.")
             continue
         filepath = os.path.join(target_dir, f"article_{i}.jpg")
         try:
             download_image(article["image_url"], filepath)
-            print(f"[{env_name}] Article {i}: image saved → {filepath}")
+            safe_print(f"[{env_name}] Article {i}: image saved → {filepath}")
         except Exception as e:
-            print(f"[{env_name}] Article {i}: failed to download image — {e}")
+            safe_print(f"[{env_name}] Article {i}: failed to download image — {e}")
 
 
 def run_scraper(driver, env_name="Local"):
     try:
-        print(f"[{env_name}] Opening {OPINION_URL} ...")
-        driver.get(OPINION_URL)
+        safe_print(f"\n[{env_name}] Opening {ELPAIS_URL} ...")
+        driver.get(ELPAIS_URL)
 
-        accept_cookie_banner(driver)
-        verify_spanish_language(driver)
+        accept_cookie_banner(driver, env_name)
+        verify_spanish_language(driver, env_name)
 
-        print(f"[{env_name}] Waiting for articles to load...")
+        safe_print(f"[{env_name}] Navigating to Opinion section...")
+        driver.execute_script(f"setTimeout(function() {{ window.location.href = '{OPINION_URL}'; }}, 500);")
+
+        safe_print(f"[{env_name}] Waiting for articles to load...")
         WebDriverWait(driver, 30).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, "article.c"))
         )
-        print(f"[{env_name}] Opinion section loaded.")
+        safe_print(f"[{env_name}] Opinion section loaded.")
 
-        print(f"\n[{env_name}] Scraping first 5 articles...")
+        safe_print(f"[{env_name}] Scraping first 5 articles...")
         articles = scrape_opinion_articles(driver)
-        print(f"[{env_name}] Found {len(articles)} articles.\n")
+        safe_print(f"[{env_name}] Found {len(articles)} articles.")
 
         translate_titles(articles)
-        print_articles(articles)
-        analyze_repeated_words(articles)
+        
+        out = f"\n=== [{env_name}] Extracted Articles ===\n"
+        for i, article in enumerate(articles, start=1):
+            out += f"--- Article {i} ---\n"
+            out += f"Title (ES): {article['title']}\n"
+            out += f"Title (EN): {article.get('translated_title', '')}\n"
+            out += f"Content:    {article['content'] or '(no teaser available)'}\n"
+            out += f"URL:        {article['url']}\n\n"
+        safe_print(out)
+        
+        analyze_repeated_words(articles, env_name)
 
-        print(f"\n[{env_name}] Downloading cover images...")
+        safe_print(f"[{env_name}] Downloading cover images...")
         save_article_images(articles, env_name)
+        safe_print(f"[{env_name}] Successfully finished all tasks.\n")
 
     except Exception as e:
-        print(f"[{env_name}] Execution failed: {e}")
+        safe_print(f"[{env_name}] Execution failed: {e}")
     finally:
         driver.quit()
 
@@ -252,7 +269,7 @@ def execute_remote(env_config):
         driver = build_remote_driver(env_config)
         run_scraper(driver, env_name)
     except Exception as e:
-        print(f"[{env_name}] Failed to start session: {e}")
+        safe_print(f"[{env_name}] ❌ Failed to start session: {e}")
 
 
 def main():
